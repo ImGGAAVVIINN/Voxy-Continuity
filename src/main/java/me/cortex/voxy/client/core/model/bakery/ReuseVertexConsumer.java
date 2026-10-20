@@ -3,6 +3,8 @@ package me.cortex.voxy.client.core.model.bakery;
 
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import me.cortex.voxy.common.util.MemoryBuffer;
+import net.fabricmc.fabric.api.client.renderer.v1.mesh.QuadView;
+import net.fabricmc.fabric.api.client.renderer.v1.sprite.SpriteFinder;
 import net.minecraft.client.model.geom.builders.UVPair;
 import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
 import net.minecraft.client.renderer.texture.MipmapStrategy;
@@ -17,6 +19,9 @@ public final class ReuseVertexConsumer implements VertexConsumer {
     private int count;
     private int defaultMeta;
 
+    //Only required for the fabric QuadView quad path (CTM aware bakes), null when not set
+    private SpriteFinder spriteFinder;
+
     public boolean anyShaded;
     public boolean anyDarkendTex;
     public boolean anyDiscard;
@@ -28,6 +33,10 @@ public final class ReuseVertexConsumer implements VertexConsumer {
     public ReuseVertexConsumer(int globalOrMetadata) {
         this.reset();
         this.globalOrMetadata = globalOrMetadata;
+    }
+
+    public void setSpriteFinder(SpriteFinder spriteFinder) {
+        this.spriteFinder = spriteFinder;
     }
 
     public ReuseVertexConsumer setDefaultMeta(int meta) {
@@ -119,6 +128,23 @@ public final class ReuseVertexConsumer implements VertexConsumer {
             this.setUv(UVPair.unpackU(puv),UVPair.unpackV(puv));
 
             this.meta(metadata|this.globalOrMetadata);
+        }
+        return this;
+    }
+
+    //Same as quad(BakedQuad, boolean) but for fabric QuadView instances (emitted via FabricBlockStateModel.emitQuads)
+    public ReuseVertexConsumer quad(QuadView quad, boolean forceSolid) {
+        int meta = 0;
+        meta |= forceSolid?0:(quad.chunkLayer()!=ChunkSectionLayer.SOLID?1:0);//has discard
+        meta |= quad.tintIndex()!=-1?4:0;//has tinting
+        this.anyShaded |= quad.diffuseShade();
+        var sprite = this.spriteFinder==null?null:this.spriteFinder.find(quad);
+        this.anyDarkendTex |= sprite!=null && sprite.contents().mipmapStrategy == MipmapStrategy.DARK_CUTOUT;
+        this.ensureCanPut();
+        for (int i = 0; i < 4; i++) {
+            this.addVertex(quad.x(i), quad.y(i), quad.z(i));
+            this.setUv(quad.u(i), quad.v(i));
+            this.meta(meta|this.globalOrMetadata);
         }
         return this;
     }

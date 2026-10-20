@@ -76,7 +76,12 @@ public class VoxyConfigMenu implements ConfigEntryPoint {
                                 new BoolOption(
                                         "voxy:ingest_enabled",
                                         Component.translatable("voxy.config.general.ingest"),
-                                        ()->CFG.ingestEnabled, v->CFG.ingestEnabled=v)
+                                        ()->CFG.ingestEnabled, v->CFG.ingestEnabled=v),
+                                new BoolOption(
+                                        "voxy:connected_textures",
+                                        Component.translatable("voxy.config.general.connectedTextures"),
+                                        ()->CFG.connectedTextures, v->CFG.connectedTextures=v)
+                                        .setPostChangeFlags(RENDER_RELOAD)
                         )
                 ).setEnabler("voxy:enabled"),
                 new Page(Component.translatable("voxy.config.rendering"),

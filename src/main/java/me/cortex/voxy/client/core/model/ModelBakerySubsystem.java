@@ -81,6 +81,19 @@ public class ModelBakerySubsystem {
         LockSupport.unpark(this.processingThread);
     }
 
+    //Requests a bake of a specific CTM variant of an already baked block, deduplication is done inside the
+    // factory (variant table) so the seenIds set is bypassed
+    public void requestVariantBake(int blockId, long[] ctmContext) {
+        if (this.mapper.getBlockStateCount() <= blockId) {
+            Logger.error("Error, got bakeing request for out of range state id. StateId: " + blockId + " max id: " + this.mapper.getBlockStateCount(), new Exception());
+            return;
+        }
+        this.enqueueLock.lock();
+        this.factory.addEntry(blockId, ctmContext);
+        this.enqueueLock.unlock();
+        LockSupport.unpark(this.processingThread);
+    }
+
     public void addBiome(Mapper.BiomeEntry biomeEntry) {
         this.factory.addBiome(biomeEntry);
         LockSupport.unpark(this.processingThread);

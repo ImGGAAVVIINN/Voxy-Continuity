@@ -117,6 +117,25 @@ public class RenderGenerationService {
         }
     }
 
+    //Asks the Model system to bake what the exception says is missing (either a whole block id or a
+    // specific CTM variant of one)
+    private void requestMissingModels(IntOpenHashSet seenMissedIds, IdNotYetComputedException e) {
+        if (e.ctmContext != null) {
+            //A CTM variant of an already baked block is missing, deduplication for this happens inside the
+            // factory so the seen set is bypassed
+            this.modelBakery.requestVariantBake(e.id, e.ctmContext);
+            return;
+        }
+        if (e.isIdBlockId) {
+            //TODO: maybe move this to _after_ task as been readded to queue??
+            if (!this.modelBakery.factory.hasModelForBlockId(e.id)) {
+                if (seenMissedIds.add(e.id)) {
+                    this.modelBakery.requestBlockBake(e.id);
+                }
+            }
+        }
+    }
+
     private WorldSection acquireSection(long pos) {
         return this.world.acquireIfExists(pos);
     }
@@ -172,14 +191,7 @@ public class RenderGenerationService {
 
                 if (other != null) {//Weve been replaced
                     //Request the block
-                    if (e.isIdBlockId) {
-                        //TODO: maybe move this to _after_ task as been readded to queue??
-                        if (!this.modelBakery.factory.hasModelForBlockId(e.id)) {
-                            if (seenMissedIds.add(e.id)) {
-                                this.modelBakery.requestBlockBake(e.id);
-                            }
-                        }
-                    }
+                    this.requestMissingModels(seenMissedIds, e);
                     //Exchange info
                     if (task.hasDoneModelRequestInner) {
                         other.hasDoneModelRequestInner = true;
@@ -199,14 +211,7 @@ public class RenderGenerationService {
                 //This is our task
 
                 //Request the block
-                if (e.isIdBlockId) {
-                    //TODO: maybe move this to _after_ task as been readded to queue??
-                    if (!this.modelBakery.factory.hasModelForBlockId(e.id)) {
-                        if (seenMissedIds.add(e.id)) {
-                            this.modelBakery.requestBlockBake(e.id);
-                        }
-                    }
-                }
+                this.requestMissingModels(seenMissedIds, e);
 
                 if (task.hasDoneModelRequestOuter || task.hasDoneModelRequestInner) {
                     MESH_FAILED_COUNTER.incrementAndGet();
@@ -223,6 +228,11 @@ public class RenderGenerationService {
                         //The reason for the extra id parameter is that we explicitly add/check against the exception id due to e.g. requesting accross a chunk boarder wont be captured in the request
                         if (e.auxData == null)//the null check this is because for it to be, the inner must already be computed
                             this.computeAndRequestRequiredModels(seenMissedIds, section);
+                        if (e.ctmContext != null) {
+                            //Bulk request the CTM variants this section needs, otherwise meshing would have
+                            //to fail once per variant that has not been baked yet
+                            factory.requestSectionCtmVariants(section, this.modelBakery::requestVariantBake);
+                        }
                         task.hasDoneModelRequestInner = true;
                     }
                     //If this happens... aahaha painnnn

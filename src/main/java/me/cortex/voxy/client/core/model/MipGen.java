@@ -27,6 +27,17 @@ public class MipGen {
         return bx+by*MODEL_TEXTURE_SIZE*3;
     }
 
+    //Pixel offset of mip level `lvl` within the model texture buffer. Matches the byte stride used
+    //when uploading the levels (each level is a third of the width and a half of the height of the
+    //previous one, i.e. a quarter of the pixel count).
+    private static long levelOffset(int lvl) {
+        long offset = 0;
+        for (int k = 0; k < lvl; k++) {
+            offset += (long)(MODEL_TEXTURE_SIZE*MODEL_TEXTURE_SIZE*3*2) >> (k<<1);
+        }
+        return offset;
+    }
+
     private static void solidify(long baseAddr, byte msk, short[] SCRATCH, ByteArrayFIFOQueue QUEUE) {
         for (int idx = 0; idx < 6; idx++) {
             if (((msk>>idx)&1)==0) continue;
@@ -117,23 +128,34 @@ public class MipGen {
         }
 
 
-        //Mip the scratch
-        long dAddr = addr;
+        //Mip each face tile independently. The six faces are packed into a single 3S x 2S atlas,
+        //so downsampling the atlas as a whole would blend pixels across face boundaries at coarse
+        //mip levels (e.g. the opaque border of a thin side face bleeding into the fully transparent
+        //up/down face of a flat glass slab). Restricting each 2x2 average to a single face tile
+        //keeps every face's mips self contained.
         for (int i = 0; i < LAYERS-1; i++) {
-            long sAddr = dAddr;
-            dAddr += (MODEL_TEXTURE_SIZE*MODEL_TEXTURE_SIZE*3*2*4)>>(i<<1);//is.. i*2 because shrink both MODEL_TEXTURE_SIZE by >>i so is 2*i total shift
-            int width = (MODEL_TEXTURE_SIZE*3)>>(i+1);
+            int dWidth = (MODEL_TEXTURE_SIZE*3)>>(i+1);
             int sWidth = (MODEL_TEXTURE_SIZE*3)>>i;
-            int height = (MODEL_TEXTURE_SIZE*2)>>(i+1);
-            //TODO: OPTIMZIE THIS
-            for (int px = 0; px < width; px++) {
-                for (int py = 0; py < height; py++) {
-                    long bp = sAddr + (px*2 + py*2*sWidth)*4;
-                    int C00 = MemoryUtil.memGetInt(bp);
-                    int C01 = MemoryUtil.memGetInt(bp+sWidth*4);
-                    int C10 = MemoryUtil.memGetInt(bp+4);
-                    int C11 = MemoryUtil.memGetInt(bp+sWidth*4+4);
-                    MemoryUtil.memPutInt(dAddr + (px+py*width) * 4L, TextureUtils.mipColours(darkened, C00, C01, C10, C11));
+            int tileSize = MODEL_TEXTURE_SIZE>>i;
+            int dTileSize = MODEL_TEXTURE_SIZE>>(i+1);
+            for (int face = 0; face < 6; face++) {
+                int sTileX = (face>>1)*tileSize;
+                int sTileY = (face&1)*tileSize;
+                int dTileX = (face>>1)*dTileSize;
+                int dTileY = (face&1)*dTileSize;
+                for (int py = 0; py < dTileSize; py++) {
+                    for (int px = 0; px < dTileSize; px++) {
+                        int sx = sTileX + px*2;
+                        int sy = sTileY + py*2;
+                        long bp = addr + ((sx + sy*sWidth) + (levelOffset(i)))*4L;
+                        int C00 = MemoryUtil.memGetInt(bp);
+                        int C01 = MemoryUtil.memGetInt(bp+sWidth*4);
+                        int C10 = MemoryUtil.memGetInt(bp+4);
+                        int C11 = MemoryUtil.memGetInt(bp+sWidth*4+4);
+                        int dx = dTileX + px;
+                        int dy = dTileY + py;
+                        MemoryUtil.memPutInt(addr + ((dx + dy*dWidth) + (levelOffset(i+1)))*4L, TextureUtils.mipColours(darkened, C00, C01, C10, C11));
+                    }
                 }
             }
         }
