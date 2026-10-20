@@ -38,6 +38,15 @@ public class RenderDataFactory {
     //private final long[] sectionData = new long[32*32*32*2];
     private final long[] sectionData = new long[32*32*32*2];
     private final long[] neighboringFaces = new long[32*32*6];
+    //Raw (unpacked) block data of the section currently being meshed, used to compare the block identity
+    //of the meshed cell against a neighbor cell that lies in another section
+    private long[] currentRawSectionData;
+    //Scratch signature of the 26 neighbor block ids used for CTM variant lookups
+    private final long[] ctmSig = new long[ModelFactory.CTM_SIGNATURE_LENGTH];
+    //Raw data arrays of the edge/corner (diagonal) neighbor sections, indexed by ctmSignatureSlot. A slot is
+    //null while its section has not been acquired. Only used for CTM variant signatures at section borders
+    private final long[][] ctmDiagonalData = new long[ModelFactory.CTM_SIGNATURE_LENGTH][];
+    private final WorldSection[] ctmDiagonalSections = new WorldSection[ModelFactory.CTM_SIGNATURE_LENGTH];
     //private final int[] neighboringOpaqueMasks = new int[32*6];
 
     private final int[] opaqueMasks = new int[32*32];
@@ -213,7 +222,7 @@ public class RenderDataFactory {
         return quadData;
     }
 
-    private int prepareSectionData(final long[] rawSectionData) {
+    private int prepareSectionData(final long[] rawSectionData, int lvl) {
         final var sectionData = this.sectionData;
         if (sectionData.length!=32*32*32*2) throw new IllegalStateException();
         if (rawSectionData.length!=32*32*32) throw new IllegalStateException();
@@ -235,9 +244,23 @@ public class RenderDataFactory {
                     sectionData[i2] = (block & (0xFFL << 56)) >>> 1;
                     sectionData[i2 + 1] = 0;
                 } else {
-                    int modelId = rawModelIds[Mapper.getBlockId(block)];
+                    int blockId = Mapper.getBlockId(block);
+                    int modelId = rawModelIds[blockId];
                     if (modelId == -1) {//Failed, so just return error
-                        return Mapper.getBlockId(block) | (1 << 31);
+                        return blockId | (1 << 31);
+                    }
+                    if (this.modelMan.isCtmSensitive(blockId)) {
+                        //The block reacts to its neighbors (e.g. connected textures). At lod level 0 resolve
+                        //the model variant for this cell's exact neighbor signature. Above level 0 a cell
+                        //aggregates a whole block region, so per cell edge signatures would produce a grid of
+                        //mismatched variants on distant terrain, use the fully connected (seamless) variant
+                        //there instead
+                        if (lvl == 0) {
+                            long[] sig = this.computeCtmSignature(rawSectionData, i);
+                            modelId = this.modelMan.getVariantModelId(blockId, sig);
+                        } else {
+                            modelId = this.modelMan.getConnectedVariantModelId(blockId);
+                        }
                     }
                     if (modelId == 0) {//modelId == 0, its basicly air so set it as air
                         sectionData[i2] = (block & (0xFFL << 56)) >>> 1;
@@ -293,6 +316,198 @@ public class RenderDataFactory {
         neighborMsk += (((((i - 33) >> 5) & 0x1F) == 0) ? 0b10000 : 0)*(((int) notEmpty)!=0?1:0);//-z
         neighborMsk += (((((i - 1) >> 5) & 0x1F) == 31) ? 0b100000 : 0)*((notEmpty >>>32)!=0?1:0);//+z
         return neighborMsk;
+    }
+
+    //Computes the CTM signature (block ids of the 26 face adjacent, edge and corner neighbors, in the
+    //canonical order of ModelFactory.ctmSignatureSlot) for the cell at linear index i. Face adjacent offsets
+    //beyond the section bounds resolve via the acquired neighboringFaces planes, edge/corner offsets via the
+    //on demand acquired diagonal neighbor sections, exactly matching what the fake level provides during the
+    //model bake so the variant keying stays consistent
+    private long[] computeCtmSignature(final long[] rawSectionData, int i) {
+        int x = i & 31;
+        int z = (i >> 5) & 31;
+        int y = (i >> 10) & 31;
+        long[] sig = this.ctmSig;
+        int slot = 0;
+        for (int dz = -1; dz <= 1; dz++) {
+            for (int dy = -1; dy <= 1; dy++) {
+                for (int dx = -1; dx <= 1; dx++) {
+                    if (dx == 0 && dy == 0 && dz == 0) continue;
+                    sig[slot++] = this.neighborBlockId(rawSectionData, x, y, z, dx, dy, dz);
+                }
+            }
+        }
+        return sig;
+    }
+
+    //Resolves the block id of the neighbor of the cell (x, y, z) (section local) at the given unit offset.
+    //Offsets that leave the section read through the neighboringFaces planes (single axis) or the acquired
+    //diagonal neighbor sections (two/three axes) so out of section neighborhoods are exact
+    private long neighborBlockId(final long[] rawSectionData, int x, int y, int z, int dx, int dy, int dz) {
+        int nx = x + dx;
+        int ny = y + dy;
+        int nz = z + dz;
+        int xOut = (nx < 0 || nx > 31)?1:0;
+        int yOut = (ny < 0 || ny > 31)?1:0;
+        int zOut = (nz < 0 || nz > 31)?1:0;
+        int out = xOut + yOut + zOut;
+        if (out == 0) {
+            return Mapper.getBlockId(rawSectionData[nx | (nz << 5) | (ny << 10)]);
+        }
+        if (out == 1) {
+            if (yOut != 0) {
+                //y planes are laid out as x + 32*z, offsets: -y at 2048, +y at 3072
+                return Mapper.getBlockId(this.neighboringFaces[(nx + (nz << 5)) + (ny < 0?32*32*2:32*32*3)]);
+            }
+            if (zOut != 0) {
+                //z planes are laid out as x + 32*y, offsets: -z at 4096, +z at 5120
+                return Mapper.getBlockId(this.neighboringFaces[(nx + (ny << 5)) + (nz < 0?32*32*4:32*32*5)]);
+            }
+            //x planes are laid out as z + 32*y, offsets: -x at 0, +x at 1024
+            return Mapper.getBlockId(this.neighboringFaces[(nz + (ny << 5)) + (nx < 0?0:32*32)]);
+        }
+        //Edge/corner, read from the diagonal neighbor section that contains (nx, ny, nz). The section offset
+        //is the (dx, dy, dz) sign triple itself, and the section local coordinate wraps the out axes to 0/31
+        int slot = ModelFactory.ctmSignatureSlot(dx, dy, dz);
+        long[] data = this.ctmDiagonalData[slot];
+        if (data == null) {
+            //Not acquired yet, this happens when the diagonal section did not exist at acquire time
+            return 0;
+        }
+        int lx = (nx < 0) ? 31 : ((nx > 31) ? 0 : nx);
+        int ly = (ny < 0) ? 31 : ((ny > 31) ? 0 : ny);
+        int lz = (nz < 0) ? 31 : ((nz > 31) ? 0 : nz);
+        return Mapper.getBlockId(data[lx | (lz << 5) | (ly << 10)]);
+    }
+
+    //Acquires the edge/corner (diagonal) neighbor sections needed for CTM signatures at this section's
+    //borders. A diagonal section is only acquired if at least one of the two/three boundary planes meeting at
+    //that edge/corner contains a non air cell, mirroring computeBoundaryPlaneMask for the face planes
+    private void acquireCtmDiagonalData(WorldSection section, int boundaryPlaneMsk) {
+        for (int dz = -1; dz <= 1; dz++) {
+            for (int dy = -1; dy <= 1; dy++) {
+                for (int dx = -1; dx <= 1; dx++) {
+                    int n = (dx != 0?1:0) + (dy != 0?1:0) + (dz != 0?1:0);
+                    if (n < 2) continue;//Only edge/corner offsets need a diagonal section
+                    int slot = ModelFactory.ctmSignatureSlot(dx, dy, dz);
+                    if (this.ctmDiagonalData[slot] != null) continue;
+                    //-x is bit 0, +x bit 1, -y bit 2, +y bit 3, -z bit 4, +z bit 5
+                    int axisLen = 0;
+                    boolean any = false;
+                    if (dx < 0) { axisLen++; any |= (boundaryPlaneMsk&1)!=0; }
+                    if (dx > 0) { axisLen++; any |= (boundaryPlaneMsk&2)!=0; }
+                    if (dy < 0) { axisLen++; any |= (boundaryPlaneMsk&4)!=0; }
+                    if (dy > 0) { axisLen++; any |= (boundaryPlaneMsk&8)!=0; }
+                    if (dz < 0) { axisLen++; any |= (boundaryPlaneMsk&16)!=0; }
+                    if (dz > 0) { axisLen++; any |= (boundaryPlaneMsk&32)!=0; }
+                    if (axisLen < n || !any) continue;//Downgrade to face/edge only, no diagonal needed
+                    WorldSection sec = this.world.acquire(section.lvl, section.x + dx, section.y + dy, section.z + dz);
+                    this.ctmDiagonalData[slot] = sec._unsafeGetRawDataArray();
+                    this.ctmDiagonalSections[slot] = sec;
+                }
+            }
+        }
+    }
+
+    private void releaseCtmDiagonalData() {
+        for (int i = 0; i < this.ctmDiagonalData.length; i++) {
+            if (this.ctmDiagonalSections[i] != null) {
+                this.ctmDiagonalSections[i].release(WorldSection.RELEASE_HINT_POSSIBLE_REUSE);
+                this.ctmDiagonalSections[i] = null;
+                this.ctmDiagonalData[i] = null;
+            }
+        }
+    }
+
+    //Bit mask (same layout as the neighbor mask) of the section boundary planes that contain at least one
+    // non air cell of this section. Only those planes can be queried by CTM variant signatures so they are
+    // acquired before prepareSectionData runs
+    private static int computeBoundaryPlaneMask(final long[] rawSectionData) {
+        int msk = 0;
+        for (int y = 0; y < 32 && (msk & 1) == 0; y++) {
+            for (int z = 0; z < 32 && (msk & 1) == 0; z++) {
+                if (!Mapper.isAir(rawSectionData[0 | (z << 5) | (y << 10)])) msk |= 1;//-x
+            }
+        }
+        for (int y = 0; y < 32 && (msk & 2) == 0; y++) {
+            for (int z = 0; z < 32 && (msk & 2) == 0; z++) {
+                if (!Mapper.isAir(rawSectionData[31 | (z << 5) | (y << 10)])) msk |= 2;//+x
+            }
+        }
+        for (int z = 0; z < 32 && (msk & 4) == 0; z++) {
+            for (int x = 0; x < 32 && (msk & 4) == 0; x++) {
+                if (!Mapper.isAir(rawSectionData[x | (z << 5)])) msk |= 4;//-y
+            }
+        }
+        for (int z = 0; z < 32 && (msk & 8) == 0; z++) {
+            for (int x = 0; x < 32 && (msk & 8) == 0; x++) {
+                if (!Mapper.isAir(rawSectionData[x | (z << 5) | (31 << 10)])) msk |= 8;//+y
+            }
+        }
+        for (int y = 0; y < 32 && (msk & 16) == 0; y++) {
+            for (int x = 0; x < 32 && (msk & 16) == 0; x++) {
+                if (!Mapper.isAir(rawSectionData[x | (0 << 5) | (y << 10)])) msk |= 16;//-z
+            }
+        }
+        for (int y = 0; y < 32 && (msk & 32) == 0; y++) {
+            for (int x = 0; x < 32 && (msk & 32) == 0; x++) {
+                if (!Mapper.isAir(rawSectionData[x | (31 << 5) | (y << 10)])) msk |= 32;//+z
+            }
+        }
+        return msk;
+    }
+
+    //Callback used to request the bake of a CTM model variant
+    @FunctionalInterface
+    public interface VariantRequester {
+        void request(int blockId, long[] ctmSig);
+    }
+
+    //Requests bakes for every CTM variant this section needs, mirroring computeAndRequestRequiredModels for
+    //block models. This keeps meshing from having to fail once per variant that has not been baked yet.
+    //Only valid right after a failed generateMesh attempt for this section, as the boundary planes of
+    //neighboringFaces must still hold this sections neighbors for the signatures to be correct
+    public void requestSectionCtmVariants(WorldSection section, VariantRequester requester) {
+        if (!this.modelMan.isCtmEnabled()) {
+            return;
+        }
+        final long[] rawSectionData = section._unsafeGetRawDataArray();
+        if (section.lvl > 0) {
+            //Above level 0 only the fully connected variant is used (per cell edge signatures would produce
+            //a variant grid on distant terrain), so only that one needs to be requested
+            for (int i = 0; i < rawSectionData.length; i++) {
+                long block = rawSectionData[i];
+                if (Mapper.isAir(block)) {
+                    continue;
+                }
+                int blockId = Mapper.getBlockId(block);
+                if (!this.modelMan.isCtmSensitive(blockId)) {
+                    continue;
+                }
+                requester.request(blockId, this.modelMan.getConnectedCtmSignature(blockId));
+            }
+            return;
+        }
+        int boundaryPlaneMsk = computeBoundaryPlaneMask(rawSectionData);
+        if (boundaryPlaneMsk != 0) {
+            this.acquireNeighborData(section, boundaryPlaneMsk);
+        }
+        try {
+            this.acquireCtmDiagonalData(section, boundaryPlaneMsk);
+            for (int i = 0; i < rawSectionData.length; i++) {
+                long block = rawSectionData[i];
+                if (Mapper.isAir(block)) {
+                    continue;
+                }
+                int blockId = Mapper.getBlockId(block);
+                if (!this.modelMan.isCtmSensitive(blockId)) {
+                    continue;
+                }
+                requester.request(blockId, this.computeCtmSignature(rawSectionData, i).clone());
+            }
+        } finally {
+            this.releaseCtmDiagonalData();
+        }
     }
 
     private void acquireNeighborData(WorldSection section, int msk) {
@@ -365,8 +580,31 @@ public class RenderDataFactory {
         return true;
     }
 
+    //Same as shouldMeshNonOpaqueBlockFace but compares block identity instead of model id. Needed at section
+    //borders, where only the neighbor's base model id is available: two adjacent CTM variant cells of the same
+    //block have different model ids but still connect, so comparing model ids would fail to cull the shared
+    //face and leave a grid of edge faces along every section boundary
+    private static boolean shouldMeshNonOpaqueBlockFaceBlockId(int face, long quad, long meta, int selfBlockId, int neighborBlockId, long neighborMeta) {
+        if (selfBlockId == neighborBlockId && (DISABLE_CULL_SAME_OCCLUDES || ModelQueries.cullsSame(meta))) return false;
+        if (!ModelQueries.faceExists(meta, face)) return false;//Dont mesh if no face
+        if (ModelQueries.faceCanBeOccluded(meta, face)) //TODO: maybe enable this
+          if (ModelQueries.faceOccludes(neighborMeta, face^1)) return false;
+        return true;
+    }
+
     private static void meshNonOpaqueFace(int face, long quad, long meta, long neighborQuad, long neighborMeta, Mesher mesher) {
-        if (shouldMeshNonOpaqueBlockFace(face, quad, meta, neighborQuad, neighborMeta)) {
+        meshNonOpaqueFace(face, quad, meta, -1, -1, neighborQuad, neighborMeta, mesher);
+    }
+
+    //Block-id aware variant of meshNonOpaqueFace. When selfBlockId/neighborBlockId are valid the shared-face
+    //cull compares block identity instead of model id: two adjacent cells of the same block using different CTM
+    //variants must still cull their shared face, otherwise the edge cell leaves a visible border frame around
+    //every variant boundary (e.g. the perimeter of a glass platform)
+    private static void meshNonOpaqueFace(int face, long quad, long meta, int selfBlockId, int neighborBlockId, long neighborQuad, long neighborMeta, Mesher mesher) {
+        boolean shouldMesh = (selfBlockId >= 0 && neighborBlockId >= 0)
+                ? shouldMeshNonOpaqueBlockFaceBlockId(face, quad, meta, selfBlockId, neighborBlockId, neighborMeta)
+                : shouldMeshNonOpaqueBlockFace(face, quad, meta, neighborQuad, neighborMeta);
+        if (shouldMesh) {
             mesher.putNext(applyQuadLight(
                     (long) (face&1) |
                     (quad&~LM) |
@@ -745,8 +983,8 @@ public class RenderDataFactory {
                         long A = this.sectionData[idx * 2];
                         long B = this.sectionData[idx * 2+1];
 
-                        meshNonOpaqueFace((axis<<1)|0, A, B, this.sectionData[(idx-skipAmount)*2], this.sectionData[(idx-skipAmount)*2+1], this.seondaryblockMesher);//-
-                        meshNonOpaqueFace((axis<<1)|1, A, B, this.sectionData[(idx+skipAmount)*2], this.sectionData[(idx+skipAmount)*2+1], this.blockMesher);//+
+                        meshNonOpaqueFace((axis<<1)|0, A, B, Mapper.getBlockId(this.currentRawSectionData[idx]), Mapper.getBlockId(this.currentRawSectionData[idx-skipAmount]), this.sectionData[(idx-skipAmount)*2], this.sectionData[(idx-skipAmount)*2+1], this.seondaryblockMesher);//-
+                        meshNonOpaqueFace((axis<<1)|1, A, B, Mapper.getBlockId(this.currentRawSectionData[idx]), Mapper.getBlockId(this.currentRawSectionData[idx+skipAmount]), this.sectionData[(idx+skipAmount)*2], this.sectionData[(idx+skipAmount)*2+1], this.blockMesher);//+
                     }
                 }
                 this.blockMesher.endRow();
@@ -804,10 +1042,12 @@ public class RenderDataFactory {
                         boolean fail = false;
                         //Check and test if can cull W.R.T neighbor
                         if (Mapper.getBlockId(neighborId) != 0) {//Not air
-                            int modelId = this.modelMan.getModelId(Mapper.getBlockId(neighborId));
+                            int neighborBlockId = Mapper.getBlockId(neighborId);
+                            int modelId = this.modelMan.getModelId(neighborBlockId);
+                            int selfBlockId = Mapper.getBlockId(this.currentRawSectionData[idx]);
 
 
-                            if (ModelQueries.cullsSame(Am) && modelId == ((A>>26)&0xFFFF)) {//TODO: FIXME, this technically isnt correct as need to check self occulsion, thinks?
+                            if (ModelQueries.cullsSame(Am) && neighborBlockId == selfBlockId) {//Same block, so cull (must compare block identity, not model id: CTM variants of the same block have different model ids but still connect)
                                 //TODO: check self occlsuion in the if statment
                                 fail = true;
                             } else {
@@ -1489,8 +1729,8 @@ public class RenderDataFactory {
                         long Am = this.sectionData[idx*2+1];
 
                         //Check and generate the mesh for both + and - faces
-                        meshNonOpaqueFace(2<<1, A, Am, this.sectionData[(idx-1)*2], this.sectionData[(idx-1)*2+1], mesherB);//-
-                        meshNonOpaqueFace((2<<1)|1, A, Am, this.sectionData[(idx+1)*2], this.sectionData[(idx+1)*2+1], mesherA);//+
+                        meshNonOpaqueFace(2<<1, A, Am, Mapper.getBlockId(this.currentRawSectionData[idx]), Mapper.getBlockId(this.currentRawSectionData[idx-1]), this.sectionData[(idx-1)*2], this.sectionData[(idx-1)*2+1], mesherB);//-
+                        meshNonOpaqueFace((2<<1)|1, A, Am, Mapper.getBlockId(this.currentRawSectionData[idx]), Mapper.getBlockId(this.currentRawSectionData[idx+1]), this.sectionData[(idx+1)*2], this.sectionData[(idx+1)*2+1], mesherA);//+
                     }
                 }
             }
@@ -1522,11 +1762,11 @@ public class RenderDataFactory {
 
 
 
-    private static void dualMeshNonOpaqueOuterX(int side, long quad, long meta, int neighborAId, int neighborLight, long neighborAMeta, long neighborBQuad, long neighborBMeta, Mesher ma, Mesher mb) {
+    private static void dualMeshNonOpaqueOuterX(int side, long quad, long meta, int selfBlockId, int neighborBlockId, int neighborLight, long neighborAMeta, long neighborBQuad, long neighborBMeta, Mesher ma, Mesher mb) {
         //side == 0 if is on 0 side and 1 if on 31 side
 
-        //TODO: Check (neighborAId!=0) && works oki
-        if ((neighborAId==0 && ModelQueries.faceExists(meta, ((2<<1)|0)^side))||(neighborAId!=0&&shouldMeshNonOpaqueBlockFace(((2<<1)|0)^side, quad, meta, ((long)neighborAId)<<26, neighborAMeta))) {
+        //TODO: Check (neighborBlockId!=0) && works oki
+        if ((neighborBlockId==0 && ModelQueries.faceExists(meta, ((2<<1)|0)^side))||(neighborBlockId!=0&&shouldMeshNonOpaqueBlockFaceBlockId(((2<<1)|0)^side, quad, meta, selfBlockId, neighborBlockId, neighborAMeta))) {
             ma.putNext(applyQuadLight(
                     ((long)side)|
                     (quad&~LM) |
@@ -1581,7 +1821,7 @@ public class RenderDataFactory {
                     nnx.skip(skipA);
                     npx.skip(skipA); skipA = 0;
 
-                    dualMeshNonOpaqueOuterX(0, A, Am, modelId, Mapper.getLightId(neighborId), nM, this.sectionData[sidx+2], this.sectionData[sidx+3], nnx, npx);
+                    dualMeshNonOpaqueOuterX(0, A, Am, Mapper.getBlockId(this.currentRawSectionData[i<<5]), Mapper.getBlockId(neighborId), Mapper.getLightId(neighborId), nM, this.sectionData[sidx+2], this.sectionData[sidx+3], nnx, npx);
                 } else {skipA++;}
 
                 if ((msk & (1<<31)) != 0) {//+x
@@ -1603,7 +1843,7 @@ public class RenderDataFactory {
                     pnx.skip(skipB);
                     ppx.skip(skipB); skipB = 0;
 
-                    dualMeshNonOpaqueOuterX(1, A, Am, modelId, Mapper.getLightId(neighborId), nM, this.sectionData[sidx-2], this.sectionData[sidx-1], ppx, pnx);
+                    dualMeshNonOpaqueOuterX(1, A, Am, Mapper.getBlockId(this.currentRawSectionData[(i<<5)+31]), Mapper.getBlockId(neighborId), Mapper.getLightId(neighborId), nM, this.sectionData[sidx-2], this.sectionData[sidx-1], ppx, pnx);
                 } else {skipB++;}
             }
             nnx.skip(skipA);
@@ -1732,14 +1972,32 @@ public class RenderDataFactory {
         Arrays.fill(this.fluidMasks, 0);
 
         //Prepare everything
-        int neighborMskAndFlags = this.prepareSectionData(section._unsafeGetRawDataArray());
+        final long[] rawSectionData = section._unsafeGetRawDataArray();
+        this.currentRawSectionData = rawSectionData;
+        //When CTM is active, prepareSectionData needs the boundary neighbor planes to compute variant
+        // signatures, so acquire every boundary plane that contains non air cells before preparing.
+        //Above lod level 0 only the fully connected variant is used, so no boundary data is needed
+        int preCtmNeighborMsk = 0;
+        if (this.modelMan.isCtmEnabled() && section.lvl == 0) {
+            preCtmNeighborMsk = computeBoundaryPlaneMask(rawSectionData);
+            if (preCtmNeighborMsk != 0) {
+                this.acquireNeighborData(section, preCtmNeighborMsk);
+            }
+            this.acquireCtmDiagonalData(section, preCtmNeighborMsk);
+        }
+        int neighborMskAndFlags;
+        try {
+            neighborMskAndFlags = this.prepareSectionData(rawSectionData, section.lvl);
+        } finally {
+            this.releaseCtmDiagonalData();
+        }
         if ((neighborMskAndFlags&(1<<31))!=0) {//We failed to get everything so throw exception
             throw new IdNotYetComputedException(neighborMskAndFlags&((1<<20)-1), true);
         }
         int neighborMsk = neighborMskAndFlags&0b11_11_11;
         int flags = neighborMskAndFlags>>>6;
         if (CHECK_NEIGHBOR_FACE_OCCLUSION) {
-            this.acquireNeighborData(section, neighborMsk);
+            this.acquireNeighborData(section, neighborMsk & ~preCtmNeighborMsk);
         }
 
         try {

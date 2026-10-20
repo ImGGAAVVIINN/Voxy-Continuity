@@ -9,10 +9,12 @@ import me.cortex.voxy.client.core.gl.GlBuffer;
 import me.cortex.voxy.client.core.gl.GlTexture;
 import me.cortex.voxy.client.core.model.bakery.SoftwareModelTextureBakery;
 import me.cortex.voxy.client.core.rendering.util.UploadStream;
+import me.cortex.voxy.client.config.VoxyConfig;
 import me.cortex.voxy.common.Logger;
 import me.cortex.voxy.common.util.MemoryBuffer;
 import me.cortex.voxy.common.util.Pair;
 import me.cortex.voxy.common.world.other.Mapper;
+import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.color.block.BlockTintSource;
 import net.minecraft.client.renderer.block.BlockAndTintGetter;
@@ -63,6 +65,29 @@ public class ModelFactory {
     public static final int MODEL_TEXTURE_SIZE = 16;
     public static final int LAYERS = Integer.numberOfTrailingZeros(MODEL_TEXTURE_SIZE);
 
+    private static final byte CTM_STATE_UNKNOWN = 0;
+    private static final byte CTM_STATE_SENSITIVE = 1;
+    private static final byte CTM_STATE_INSENSITIVE = 2;
+    //Number of neighbor block ids in a CTM signature: the 26 face adjacent, edge and corner neighbors, which
+    //covers every position the connected texture methods of e.g. Continuity can query
+    public static final int CTM_SIGNATURE_LENGTH = 26;
+    //All air neighbor signature, the context free (default) bake of a block doubles as this variant
+    private static final long[] ISOLATED_CTM_SIG = new long[CTM_SIGNATURE_LENGTH];
+
+    //Canonical order of the 26 signature entries: dz, dy and dx each iterating -1, 0, 1 with the center
+    //(0, 0, 0) skipped. Both the model bake (SoftwareModelTextureBakery.CtmLevel) and the mesher
+    //(RenderDataFactory) must use this exact ordering
+    public static int ctmSignatureSlot(int dx, int dy, int dz) {
+        if (dx < -1 || dx > 1 || dy < -1 || dy > 1 || dz < -1 || dz > 1) {
+            return -1;
+        }
+        int idx = ((dz + 1) * 3 + (dy + 1)) * 3 + (dx + 1);
+        if (idx == 13) {
+            return -1;//Center, this is the block being baked, not a neighbor
+        }
+        return idx > 13 ? idx - 1 : idx;
+    }
+
     //TODO: replace the fluid BlockState with a client model id integer of the fluidState, requires looking up
     // the fluid state in the mipper
     private record ModelEntry(ColourDepthTextureData down, ColourDepthTextureData up, ColourDepthTextureData north, ColourDepthTextureData south, ColourDepthTextureData west, ColourDepthTextureData east, int fluidBlockStateId, int tintingColour) {
@@ -75,6 +100,15 @@ public class ModelFactory {
 
     public final SoftwareModelTextureBakery bakery2;
     private final long bakeScratchBuffer = MemoryUtil.nmemAlloc(MODEL_TEXTURE_SIZE*MODEL_TEXTURE_SIZE*8*6);
+    //Second scratch buffer used by the CTM sensitivity probe (baked with all neighbors being the block itself)
+    private final long probeScratchBuffer;
+
+    //Whether connected textures aware baking is active (continuity loaded and a fabric renderer is available)
+    private final boolean ctmEnabled;
+    //Per block state id CTM sensitivity: 0 = not probed, 1 = context sensitive, 2 = probed insensitive
+    private final byte[] ctmFlags;
+    //Copy-on-write map of (blockId, 6 face adjacent neighbor block ids) -> model id for CTM sensitive blocks
+    private volatile VariantTable variantTable = new VariantTable(16);
 
 
     //Model data might also contain a constant colour if the colour resolver produces a constant colour, this saves space in the
@@ -135,8 +169,12 @@ public class ModelFactory {
     public ModelFactory(Mapper mapper, ModelStore storage) {
         this.mapper = mapper;
         this.storage = storage;
-        this.bakery2 = new SoftwareModelTextureBakery();
+        boolean ctmRequested = FabricLoader.getInstance().isModLoaded("continuity") && VoxyConfig.CONFIG.connectedTextures;
+        this.bakery2 = new SoftwareModelTextureBakery(mapper, ctmRequested);
         this.bakery2.setupTexture();
+        this.ctmEnabled = this.bakery2.isCtmActive();
+        this.probeScratchBuffer = this.ctmEnabled?MemoryUtil.nmemAlloc(MODEL_TEXTURE_SIZE*MODEL_TEXTURE_SIZE*8*6):0;
+        this.ctmFlags = this.ctmEnabled?new byte[1<<20]:null;
 
         this.rasterUV = false;
 
@@ -154,16 +192,10 @@ public class ModelFactory {
         this.customBlockStateIdMapping = mapping;
     }
 
-    private static final record BlockBake(int blockId, BlockState state) {
+    private static final record BlockBake(int blockId, BlockState state, long[] ctmSig) {
     }
 
-    public boolean addEntry(int blockId) {
-        if (this.idMappings[blockId] != -1) {
-            return false;
-        }
-
-
-
+    private BlockState resolveBlockState(int blockId) {
         var blockState = this.mapper.getBlockStateFromBlockId(blockId);
         if (blockState.getBlock() instanceof StairBlock sb) {
                 /*
@@ -174,6 +206,43 @@ public class ModelFactory {
                 }*/
             blockState = sb.baseState.getBlock().withPropertiesOf(blockState);
         }
+        return blockState;
+    }
+
+    public boolean addEntry(int blockId) {
+        return this.addEntry(blockId, null);
+    }
+
+    //ctmSig non null requests a bake of the specific CTM variant of the block keyed by the 26 neighbor
+    // block ids, the default model of the block is required to already exist/be in flight
+    public boolean addEntry(int blockId, long[] ctmSig) {
+        if (ctmSig != null) {
+            var blockState = this.resolveBlockState(blockId);
+            this.blockStatesInFlightLock.lock();
+            try {
+                VariantTable table = this.variantTable;
+                if (table.get(blockId, ctmSig) != VariantTable.ABSENT) {
+                    //Variant is already baked or in flight
+                    return false;
+                }
+
+                VarHandle.loadLoadFence();
+
+                this.variantTable = table.withPut(blockId, ctmSig, VariantTable.IN_FLIGHT);
+                this.bakeQueue.add(new BlockBake(blockId, blockState, ctmSig));
+                return true;
+            } finally {
+                this.blockStatesInFlightLock.unlock();
+            }
+        }
+
+        if (this.idMappings[blockId] != -1) {
+            return false;
+        }
+
+
+
+        var blockState = this.resolveBlockState(blockId);
 
         //We do this first so that it is always guarenteed that fluid models are ordered before the block models
 
@@ -214,7 +283,7 @@ public class ModelFactory {
             if (this.idMappings[blockId] != -1) {
                 return false;
             }
-            this.bakeQueue.add(new BlockBake(blockId, blockState));
+            this.bakeQueue.add(new BlockBake(blockId, blockState, null));
             return true;
 
         } finally {
@@ -225,37 +294,89 @@ public class ModelFactory {
     private boolean processModelResult() {
         var bake = this.bakeQueue.poll();
         if (bake == null) return false;
-        ColourDepthTextureData[] textureData = new ColourDepthTextureData[6];
 
-        int flags = this.bakery2.renderToOutput(bake.state, this.bakeScratchBuffer, this.rasterUV);
+        int flags = this.bakery2.renderToOutput(bake.state, this.bakeScratchBuffer, this.rasterUV, bake.ctmSig);
+        ColourDepthTextureData[] textureData = readTextureData(this.bakeScratchBuffer);
 
-
-        {//Create texture data
-            long ptr = this.bakeScratchBuffer;
-            //long ptr = result.rawData.address;
-            final int FACE_SIZE = MODEL_TEXTURE_SIZE * MODEL_TEXTURE_SIZE;
-            for (int face = 0; face < 6; face++) {
-                long faceDataPtr = ptr + (FACE_SIZE * 4) * face * 2;
-                int[] colour = new int[FACE_SIZE];
-                int[] depth = new int[FACE_SIZE];
-
-                //Copy out colour
-                for (int i = 0; i < FACE_SIZE; i++) {
-                    ////De-interpolate results
-                    //colour[i] = MemoryUtil.memGetInt(faceDataPtr + (i * 4 * 2));
-                    //depth[i] = MemoryUtil.memGetInt(faceDataPtr + (i * 4 * 2) + 4);
-
-                    long value = MemoryUtil.memGetLong(faceDataPtr+i*8);
-                    colour[i] = (int)value;
-                    depth[i] = (int) (value>>>32);
-                }
-                textureData[face] = new ColourDepthTextureData(colour, depth, MODEL_TEXTURE_SIZE, MODEL_TEXTURE_SIZE);
+        //CTM sensitivity probe: render the block a second time with all 6 face neighbors being the block
+        // itself. If the output differs from the context free bake the model reacts to its neighbors (e.g.
+        // Continuity CTM), so every neighbor signature needs its own model variant for this block.
+        // The probe result is processed as a variant below so its model id is available immediately.
+        ColourDepthTextureData[] probeTextureData = null;
+        int probeFlags = 0;
+        long[] selfSig = null;
+        if (this.ctmEnabled && bake.ctmSig == null && !(bake.state.getBlock() instanceof LiquidBlock)
+                && this.ctmFlags[bake.blockId] == CTM_STATE_UNKNOWN) {
+            selfSig = new long[CTM_SIGNATURE_LENGTH];
+            Arrays.fill(selfSig, bake.blockId);
+            probeFlags = this.bakery2.renderToOutput(bake.state, this.probeScratchBuffer, this.rasterUV, selfSig);
+            boolean sensitive = probeFlags != flags || !buffersEqual(this.bakeScratchBuffer, this.probeScratchBuffer);
+            //NOTE: the flag is written before idMappings is published (in processTextureBakeResult below),
+            // mesh threads read the flag only after they observe a model id for this block, so the flag is
+            // guaranteed to be visible to them
+            this.ctmFlags[bake.blockId] = sensitive ? CTM_STATE_SENSITIVE : CTM_STATE_INSENSITIVE;
+            if (sensitive) {
+                probeTextureData = readTextureData(this.probeScratchBuffer);
+            } else {
+                selfSig = null;
             }
         }
 
+        //The probe variant is processed BEFORE the default bake so that no mesh thread can ever observe the
+        // completed default model without the probe variant also being present
+        if (probeTextureData != null) {
+            ChunkSectionLayer probeLayer = computeLayer(probeTextureData, probeFlags, bake.state);
+            var probeResult = this.processTextureBakeResult(bake.blockId, bake.state, probeTextureData,
+                    (probeFlags&1)!=0, (probeFlags&2)!=0, probeLayer, selfSig);
+            if (probeResult != null) {
+                this.uploadResults.add(probeResult);
+            }
+        }
 
-        boolean hasDarkenedTextures = (flags&2)!=0;
-        boolean isShaded = (flags&1)!=0;
+        ChunkSectionLayer layer = computeLayer(textureData, flags, bake.state);
+        var bakeResult = this.processTextureBakeResult(bake.blockId, bake.state, textureData, (flags&1)!=0, (flags&2)!=0, layer, bake.ctmSig);
+        if (bakeResult!=null) {
+            this.uploadResults.add(bakeResult);
+        }
+
+        if (probeTextureData != null) {
+            //The context free bake IS the all air neighbor variant of this block, register it as such so
+            // that cells surrounded by air dont need an extra bake round trip
+            this.putVariant(bake.blockId, ISOLATED_CTM_SIG, this.idMappings[bake.blockId]);
+        }
+        return !this.bakeQueue.isEmpty();
+    }
+
+    private static ColourDepthTextureData[] readTextureData(long ptr) {
+        ColourDepthTextureData[] textureData = new ColourDepthTextureData[6];
+        final int FACE_SIZE = MODEL_TEXTURE_SIZE * MODEL_TEXTURE_SIZE;
+        for (int face = 0; face < 6; face++) {
+            long faceDataPtr = ptr + (FACE_SIZE * 4) * face * 2;
+            int[] colour = new int[FACE_SIZE];
+            int[] depth = new int[FACE_SIZE];
+
+            //Copy out colour
+            for (int i = 0; i < FACE_SIZE; i++) {
+                long value = MemoryUtil.memGetLong(faceDataPtr+i*8);
+                colour[i] = (int)value;
+                depth[i] = (int) (value>>>32);
+            }
+            textureData[face] = new ColourDepthTextureData(colour, depth, MODEL_TEXTURE_SIZE, MODEL_TEXTURE_SIZE);
+        }
+        return textureData;
+    }
+
+    private static boolean buffersEqual(long a, long b) {
+        final int PIXELS = MODEL_TEXTURE_SIZE * MODEL_TEXTURE_SIZE * 6;
+        for (int i = 0; i < PIXELS; i++) {
+            if (MemoryUtil.memGetLong(a + (long) i*8) != MemoryUtil.memGetLong(b + (long) i*8)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static ChunkSectionLayer computeLayer(ColourDepthTextureData[] textureData, int flags, BlockState state) {
         ChunkSectionLayer layer = null;
         if (layer==null && (flags&4)!=0) {
             //we do an extra check here to be sure texture is translucent
@@ -284,19 +405,13 @@ public class ModelFactory {
         if (layer==null && (flags&8)!=0) {
             layer = ChunkSectionLayer.CUTOUT;
         }
-        if (bake.state.is(BlockTags.LEAVES)) {
+        if (state.is(BlockTags.LEAVES)) {
             layer = ChunkSectionLayer.SOLID;
         }
         if (layer == null) {
             layer = ChunkSectionLayer.SOLID;
         }
-
-
-        var bakeResult = this.processTextureBakeResult(bake.blockId, bake.state, textureData, isShaded, hasDarkenedTextures, layer);
-        if (bakeResult!=null) {
-            this.uploadResults.add(bakeResult);
-        }
-        return !this.bakeQueue.isEmpty();
+        return layer;
     }
 
     private final ConcurrentLinkedDeque<Mapper.BiomeEntry> biomeQueue = new ConcurrentLinkedDeque<>();
@@ -393,18 +508,30 @@ public class ModelFactory {
         }
     }
 
-    private ModelBakeResultUpload processTextureBakeResult(int blockId, BlockState blockState, ColourDepthTextureData[] textureData, boolean isShaded, boolean darkenedTinting, ChunkSectionLayer layer) {
-        if (this.idMappings[blockId] != -1) {
-            //This should be impossible to reach as it means that multiple bakes for the same blockId happened and where inflight at the same time!
-            throw new IllegalStateException("Block id already added: " + blockId + " for state: " + blockState);
-        }
+    private ModelBakeResultUpload processTextureBakeResult(int blockId, BlockState blockState, ColourDepthTextureData[] textureData, boolean isShaded, boolean darkenedTinting, ChunkSectionLayer layer, long[] ctmSig) {
+        boolean isVariant = ctmSig != null;
+        if (!isVariant) {
+            if (this.idMappings[blockId] != -1) {
+                //This should be impossible to reach as it means that multiple bakes for the same blockId happened and where inflight at the same time!
+                throw new IllegalStateException("Block id already added: " + blockId + " for state: " + blockState);
+            }
 
-        this.blockStatesInFlightLock.lock();
-        if (!this.blockStatesInFlight.contains(blockId)) {
+            this.blockStatesInFlightLock.lock();
+            if (!this.blockStatesInFlight.contains(blockId)) {
+                this.blockStatesInFlightLock.unlock();
+                throw new IllegalStateException("processing a texture bake result but the block state was not in flight!!");
+            }
             this.blockStatesInFlightLock.unlock();
-            throw new IllegalStateException("processing a texture bake result but the block state was not in flight!!");
+        } else {
+            //Variant results are deduplicated against the variant table instead, a variant that was already
+            // resolved (e.g. raced with the probe registration) is simply dropped
+            this.blockStatesInFlightLock.lock();
+            int existing = this.variantTable.get(blockId, ctmSig);
+            this.blockStatesInFlightLock.unlock();
+            if (existing >= 0) {
+                return null;
+            }
         }
-        this.blockStatesInFlightLock.unlock();
 
         //TODO: add thing for `blockState.hasEmissiveLighting()` and `blockState.getLuminance()`
 
@@ -438,6 +565,10 @@ public class ModelFactory {
             entry = new ModelEntry(textureData, clientFluidStateId, isBiomeColourDependent||tintSources==null?-1:captureColourConstant(tintSources, blockState, DEFAULT_BIOME)|0xFF000000);
             int possibleDuplicate = this.modelTexture2id.getInt(entry);
             if (possibleDuplicate != -1) {//Duplicate found
+                if (isVariant) {
+                    this.putVariant(blockId, ctmSig, possibleDuplicate);
+                    return null;
+                }
                 this.idMappings[blockId] = possibleDuplicate;
                 modelId = possibleDuplicate;
                 //Remove from flight
@@ -449,6 +580,11 @@ public class ModelFactory {
                 this.blockStatesInFlightLock.unlock();
                 return null;
             } else {//Not a duplicate so create a new entry
+                if (this.modelTexture2id.size() >= (1<<16)) {
+                    //Model ids are limited to 16 bits by the texture atlas/metadata layout, degrade
+                    // gracefully instead of silently corrupting the upload addressing
+                    return this.degradeModelSpaceExhausted(blockId, ctmSig, isVariant, blockState);
+                }
                 modelId = this.modelTexture2id.size();
                 //NOTE: we set the mapping at the very end so that race conditions with this and getMetadata dont occur
                 //this.idMappings[blockId] = modelId;
@@ -690,16 +826,50 @@ public class ModelFactory {
         //glGenerateTextureMipmap(this.textures.id);
 
         //Set the mapping at the very end
-        this.idMappings[blockId] = modelId;
+        if (isVariant) {
+            this.putVariant(blockId, ctmSig, modelId);
+        } else {
+            this.idMappings[blockId] = modelId;
 
+            this.blockStatesInFlightLock.lock();
+            if (!this.blockStatesInFlight.remove(blockId)) {
+                this.blockStatesInFlightLock.unlock();
+                throw new IllegalStateException("processing a texture bake result but the block state was not in flight!!");
+            }
+            this.blockStatesInFlightLock.unlock();
+        }
+
+        return uploadResult;
+    }
+
+    //Called when no more model ids can be allocated, maps the block/variant onto a safe fallback so that
+    // in flight bookkeeping always terminates
+    private ModelBakeResultUpload degradeModelSpaceExhausted(int blockId, long[] ctmSig, boolean isVariant, BlockState blockState) {
+        Logger.error("Voxy model id space exhausted (65536 models), degrading block state: " + blockState);
+        if (isVariant) {
+            this.blockStatesInFlightLock.lock();
+            try {
+                int existing = this.variantTable.get(blockId, ctmSig);
+                int base = this.idMappings[blockId];
+                if (existing == VariantTable.ABSENT && base == -1) {
+                    //Probe path racing the default bake, leave it absent so the variant gets re-requested
+                    // once the default model exists and then degrades to the default model id
+                    return null;
+                }
+                this.variantTable = this.variantTable.withPut(blockId, ctmSig, Math.max(0, base));
+            } finally {
+                this.blockStatesInFlightLock.unlock();
+            }
+            return null;
+        }
+        this.idMappings[blockId] = 0;//0 is the air/empty model
         this.blockStatesInFlightLock.lock();
         if (!this.blockStatesInFlight.remove(blockId)) {
             this.blockStatesInFlightLock.unlock();
             throw new IllegalStateException("processing a texture bake result but the block state was not in flight!!");
         }
         this.blockStatesInFlightLock.unlock();
-
-        return uploadResult;
+        return null;
     }
 
     private static int getBlockLightEmission(BlockState state) {
@@ -957,6 +1127,62 @@ public class ModelFactory {
         return this.idMappings[blockId] != -1;
     }
 
+    public boolean isCtmEnabled() {
+        return this.ctmEnabled;
+    }
+
+    //Whether the block's model reacted to its face adjacent neighbors when probed, only meaningful
+    // after the block's default model has been baked
+    public boolean isCtmSensitive(int blockId) {
+        return this.ctmEnabled && this.ctmFlags[blockId] == CTM_STATE_SENSITIVE;
+    }
+
+    //Returns the model id for the CTM variant of the block keyed by the signature, throws
+    // IdNotYetComputedException (carrying the signature) when it has not been baked yet
+    public int getVariantModelId(int blockId, long[] ctmSig) {
+        int modelId = this.variantTable.get(blockId, ctmSig);
+        if (modelId < 0) {//Absent or in flight
+            throw new IdNotYetComputedException(blockId, true, ctmSig.clone());
+        }
+        return modelId;
+    }
+
+    //Returns the model id of the fully connected variant of a block (every neighbor being the block
+    //itself). At LOD levels above 0 a cell aggregates many blocks so per cell edge signatures are
+    //meaningless; using the fully connected variant there matches the seamless distant appearance
+    //instead of producing a grid of edge/border variants
+    public int getConnectedVariantModelId(int blockId) {
+        long[] sig = this.getConnectedCtmSignature(blockId);
+        int modelId = this.variantTable.get(blockId, sig);
+        if (modelId < 0) {//Absent or in flight
+            throw new IdNotYetComputedException(blockId, true, sig.clone());
+        }
+        return modelId;
+    }
+
+    //The all self neighbor signature for a block, allocated on first use (variants are only resolved
+    //for CTM sensitive blocks, so this stays bounded by the number of sensitive blocks)
+    private final java.util.concurrent.ConcurrentHashMap<Integer, long[]> connectedSigs = new java.util.concurrent.ConcurrentHashMap<>();
+    public long[] getConnectedCtmSignature(int blockId) {
+        long[] sig = this.connectedSigs.get(blockId);
+        if (sig == null) {
+            sig = new long[CTM_SIGNATURE_LENGTH];
+            Arrays.fill(sig, blockId);
+            this.connectedSigs.put(blockId, sig);
+        }
+        return sig;
+    }
+
+    //Publishes a resolved variant model id, takes blockStatesInFlightLock (safe to call with it held)
+    private void putVariant(int blockId, long[] ctmSig, int modelId) {
+        this.blockStatesInFlightLock.lock();
+        try {
+            this.variantTable = this.variantTable.withPut(blockId, ctmSig, modelId);
+        } finally {
+            this.blockStatesInFlightLock.unlock();
+        }
+    }
+
     public int getFluidClientStateId(int clientBlockStateId) {
         int map = this.fluidStateLUT[clientBlockStateId];
         if (map == -1) {
@@ -973,6 +1199,9 @@ public class ModelFactory {
     public void free() {
         this.bakery2.free();
         MemoryUtil.nmemFree(this.bakeScratchBuffer);
+        if (this.ctmEnabled) {
+            MemoryUtil.nmemFree(this.probeScratchBuffer);
+        }
         while (!this.uploadResults.isEmpty()) {
             this.uploadResults.poll().free();
         }
@@ -996,5 +1225,97 @@ public class ModelFactory {
         int total = 0;
         for (;size!=0;size>>=1) total += size*size;
         return total;
+    }
+
+    //Copy-on-write open addressed hash table mapping (blockId, 26 neighbor block ids) to a
+    // model id. Written exclusively by the factory thread while holding blockStatesInFlightLock, the mesh
+    // threads read it lock free via the volatile reference so they always observe a consistent snapshot.
+    private static final class VariantTable {
+        static final int ABSENT = -1;
+        static final int IN_FLIGHT = -2;
+        private static final int STRIDE = CTM_SIGNATURE_LENGTH + 1;//blockId + neighbor ids
+
+        private final long[] keys;
+        private final int[] values;
+        private final int mask;//capacity - 1, capacity is a power of 2
+        private int occupied;
+
+        VariantTable(int capacity) {
+            this.keys = new long[capacity*STRIDE];
+            this.values = new int[capacity];
+            this.mask = capacity-1;
+            Arrays.fill(this.keys, ABSENT);//block ids are always >= 0 so -1 marks an empty slot
+            Arrays.fill(this.values, ABSENT);
+        }
+
+        private static int slotFor(int blockId, long[] sig, int sigBase, int mask) {
+            long h = 0x9E3779B97F4A7C15L * (blockId + 0x9E37L);
+            for (int i = 0; i < CTM_SIGNATURE_LENGTH; i++) {
+                long s = sig[sigBase+i] + 0x9E37L;
+                h = (h ^ s) * 0xC2B2AE3D27D4EB4FL;
+                h ^= (h >>> 31);
+            }
+            h ^= (h >>> 29);
+            return ((int) h) & mask;
+        }
+
+        private static boolean sigMatches(long[] keys, int base, long[] sig, int sigBase) {
+            boolean match = true;
+            for (int i = 0; i < CTM_SIGNATURE_LENGTH; i++) {
+                match &= keys[base+1+i] == sig[sigBase+i];
+            }
+            return match;
+        }
+
+        int get(int blockId, long[] sig) {
+            int slot = slotFor(blockId, sig, 0, this.mask);
+            while (true) {
+                int base = slot*STRIDE;
+                long key = this.keys[base];
+                if (key == ABSENT) {
+                    return ABSENT;
+                }
+                if (key == blockId && sigMatches(this.keys, base, sig, 0)) {
+                    return this.values[slot];
+                }
+                slot = (slot+1) & this.mask;
+            }
+        }
+
+        //Copies the signature (starting at srcBase in `src`) into the table
+        private void insert(int blockId, long[] src, int srcBase, int value) {
+            int slot = slotFor(blockId, src, srcBase, this.mask);
+            while (true) {
+                int base = slot*STRIDE;
+                long key = this.keys[base];
+                if (key == ABSENT) {
+                    this.keys[base] = blockId;
+                    System.arraycopy(src, srcBase, this.keys, base+1, CTM_SIGNATURE_LENGTH);
+                    this.values[slot] = value;
+                    this.occupied++;
+                    return;
+                }
+                if (key == blockId && sigMatches(this.keys, base, src, srcBase)) {
+                    this.values[slot] = value;
+                    return;
+                }
+                slot = (slot+1) & this.mask;
+            }
+        }
+
+        //Returns a new table with the entry put, `this` is never mutated as readers may be using it
+        VariantTable withPut(int blockId, long[] sig, int value) {
+            int capacity = this.mask+1;
+            int newCapacity = ((this.occupied+1)*2 > capacity)?capacity*2:capacity;
+            VariantTable out = new VariantTable(newCapacity);
+            for (int slot = 0; slot <= this.mask; slot++) {
+                int base = slot*STRIDE;
+                long key = this.keys[base];
+                if (key == ABSENT) continue;
+                out.insert((int) key, this.keys, base+1, this.values[slot]);
+            }
+            out.insert(blockId, sig, 0, value);
+            return out;
+        }
     }
 }

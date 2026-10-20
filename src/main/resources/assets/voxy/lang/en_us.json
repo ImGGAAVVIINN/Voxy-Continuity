@@ -16,6 +16,9 @@
   "voxy.config.general.ingest": "Chunk Ingest",
   "voxy.config.general.ingest.tooltip": "Enables or disables voxies ability to convert new chunks into LoDs",
 
+  "voxy.config.general.connectedTextures": "Connected Textures",
+  "voxy.config.general.connectedTextures.tooltip": "Bakes connected texture (CTM) aware LoD models when the Continuity mod is loaded",
+  
   "voxy.config.general.rendering": "Voxy Rendering",
   "voxy.config.general.rendering.tooltip": "Enables or disables voxy rendering",
 
