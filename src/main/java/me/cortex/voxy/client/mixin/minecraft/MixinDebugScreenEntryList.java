@@ -27,8 +27,9 @@ public abstract class MixinDebugScreenEntryList {
     @Inject(method = "rebuildCurrentList", at = @At(value = "INVOKE", target = "Ljava/util/List;sort(Ljava/util/Comparator;)V"))
     private void voxy$injectVersionDisplay(CallbackInfo cir) {
         if (this.isOverlayVisible()) {
-            if (!this.currentlyEnabled.contains(DebugEntries.VERSION)) {
-                this.currentlyEnabled.add(DebugEntries.VERSION);
+            var id = DebugEntries.VERSION;
+            if (!this.currentlyEnabled.contains(id)) {
+                this.currentlyEnabled.add(id);
             }
         }
 

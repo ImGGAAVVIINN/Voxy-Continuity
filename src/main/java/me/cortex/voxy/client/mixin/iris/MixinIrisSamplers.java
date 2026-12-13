@@ -17,7 +17,7 @@ import java.util.function.Supplier;
 
 @Mixin(value = IrisSamplers.class, remap = false)
 public class MixinIrisSamplers {
-    //Iris 1.12 has two overloads, the 5 arg one delegates to this one so only inject into the full one
+    //The 5 arg overload delegates to this one
     @Inject(method = "addRenderTargetSamplers(Lnet/irisshaders/iris/gl/sampler/SamplerHolder;Ljava/util/function/Supplier;Lnet/irisshaders/iris/targets/RenderTargets;ZLnet/irisshaders/iris/pipeline/WorldRenderingPipeline;Lnet/irisshaders/iris/targets/RenderTargetMipmapState;)V", at = @At("TAIL"))
     private static void voxy$injectSamplers(SamplerHolder samplers, Supplier<ImmutableSet<Integer>> flipped, RenderTargets renderTargets, boolean isFullscreenPass, WorldRenderingPipeline pipeline, RenderTargetMipmapState mipmaps, CallbackInfo ci) {
         if (pipeline instanceof IrisRenderingPipeline ipipe) {

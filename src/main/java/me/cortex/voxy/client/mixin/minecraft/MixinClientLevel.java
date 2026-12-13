@@ -34,7 +34,16 @@ public abstract class MixinClientLevel {
     @Shadow public abstract ClientChunkCache getChunkSource();
 
     @Inject(method = "<init>", at = @At("TAIL"))
-    private void voxy$getBottom(CallbackInfo cir) {
+    private void voxy$getBottom(
+            final ClientPacketListener connection,
+            final ClientLevel.ClientLevelData levelData,
+            final ResourceKey<Level> dimension,
+            final Holder<DimensionType> dimensionType,
+            final int serverChunkRadius,
+            final int serverSimulationDistance,
+            final LevelExtractor levelExtractor,
+            final int seaLevel,
+            CallbackInfo cir) {
         this.bottomSectionY = ((Level)(Object)this).getMinY()>>4;
     }
 

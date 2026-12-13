@@ -11,13 +11,13 @@ import me.cortex.voxy.client.core.rendering.section.backend.AbstractSectionRende
 import me.cortex.voxy.client.core.rendering.util.DepthFramebuffer;
 import me.cortex.voxy.client.core.rendering.util.UploadStream;
 import me.cortex.voxy.client.iris.IrisVoxyRenderPipelineData;
-import me.cortex.voxy.client.iris.VoxyDepthMirror;
 import net.irisshaders.iris.shaderpack.materialmap.WorldRenderingSettings;
 import org.joml.Matrix4f;
 import org.lwjgl.opengl.GL30;
 
 import java.util.List;
 import java.util.function.BooleanSupplier;
+import java.util.function.IntSupplier;
 
 import static org.lwjgl.opengl.GL11.GL_DEPTH_BUFFER_BIT;
 import static org.lwjgl.opengl.GL30C.*;
@@ -37,10 +37,6 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
 
     private final GlBuffer shaderUniforms;
 
-    //RenderPearl copies of the voxy depth buffers, Iris 1.12 can only sample RenderPearl textures in shader pack passes
-    public final VoxyDepthMirror opaqueDepthMirror = new VoxyDepthMirror("Voxy depth / Opaque");
-    public final VoxyDepthMirror translucentDepthMirror = new VoxyDepthMirror("Voxy depth / Translucent");
-
     public IrisVoxyRenderPipeline(RenderProperties properties, IrisVoxyRenderPipelineData data, AsyncNodeManager nodeManager, NodeCleaner nodeCleaner, HierarchicalOcclusionTraverser traversal, BooleanSupplier frexSupplier) {
         super(properties, nodeManager, nodeCleaner, traversal, frexSupplier, data.shouldDeferTranslucency());
         this.data = data;
@@ -50,24 +46,9 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
         this.data.thePipeline = this;
 
         //Bind the drawbuffers
-        var oDT = this.data.opaqueDrawTargets;
-        int[] binding = new int[oDT.length];
-        for (int i = 0; i < oDT.length; i++) {
-            binding[i] = GL30.GL_COLOR_ATTACHMENT0+i;
-            glNamedFramebufferTexture(this.fb.framebuffer.id, GL30.GL_COLOR_ATTACHMENT0+i, oDT[i], 0);
-        }
-        glNamedFramebufferDrawBuffers(this.fb.framebuffer.id, binding);
-
-        var tDT = this.data.translucentDrawTargets;
-        binding = new int[tDT.length];
-        for (int i = 0; i < tDT.length; i++) {
-            binding[i] = GL30.GL_COLOR_ATTACHMENT0+i;
-            glNamedFramebufferTexture(this.fbTranslucent.framebuffer.id, GL30.GL_COLOR_ATTACHMENT0+i, tDT[i], 0);
-        }
-        glNamedFramebufferDrawBuffers(this.fbTranslucent.framebuffer.id, binding);
-
-        this.fb.framebuffer.verify();
-        this.fbTranslucent.framebuffer.verify();
+        this.boundOpaqueTargets = new int[this.data.opaqueDrawTargets.length];
+        this.boundTranslucentTargets = new int[this.data.translucentDrawTargets.length];
+        this.bindDrawTargets();
 
         if (data.getUniforms() != null) {
             this.shaderUniforms = new GlBuffer(data.getUniforms().size());
@@ -89,6 +70,37 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
         modelService.factory.setCustomBlockStateMapping(WorldRenderingSettings.INSTANCE.getBlockStateIds());
     }
 
+    private final int[] boundOpaqueTargets;
+    private final int[] boundTranslucentTargets;
+
+    //Iris recreates its render targets on resize, (re)attach them whenever the texture ids change
+    private void bindDrawTargets() {
+        boolean changed = attachTargets(this.fb.framebuffer.id, this.data.opaqueDrawTargets, this.boundOpaqueTargets);
+        changed |= attachTargets(this.fbTranslucent.framebuffer.id, this.data.translucentDrawTargets, this.boundTranslucentTargets);
+        if (changed) {
+            this.fb.framebuffer.verify();
+            this.fbTranslucent.framebuffer.verify();
+        }
+    }
+
+    private static boolean attachTargets(int framebuffer, IntSupplier[] targets, int[] bound) {
+        boolean changed = false;
+        int[] binding = new int[targets.length];
+        for (int i = 0; i < targets.length; i++) {
+            binding[i] = GL30.GL_COLOR_ATTACHMENT0+i;
+            int id = targets[i].getAsInt();
+            if (id != bound[i] || bound[i] == 0) {
+                glNamedFramebufferTexture(framebuffer, GL30.GL_COLOR_ATTACHMENT0+i, id, 0);
+                bound[i] = id;
+                changed = true;
+            }
+        }
+        if (changed) {
+            glNamedFramebufferDrawBuffers(framebuffer, binding);
+        }
+        return changed;
+    }
+
     @Override
     public void free() {
         if (this.data.thePipeline != this) {
@@ -98,8 +110,6 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
 
         this.depthBlit.delete();
         this.fbTranslucent.free();
-        this.opaqueDepthMirror.free();
-        this.translucentDepthMirror.free();
 
         if (this.shaderDepthHackFixTransformBlit != null) {
             this.shaderDepthHackFixTransformBlit.delete();
@@ -115,6 +125,7 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
     @Override
     public void preSetup(Viewport<?> viewport) {
         super.preSetup(viewport);
+        this.bindDrawTargets();
         if (this.shaderUniforms != null) {
             //Update the uniforms
             long ptr = UploadStream.INSTANCE.uploadTo(this.shaderUniforms);
@@ -170,15 +181,10 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
             msk |= GL_COLOR_BUFFER_BIT;
         }
         glBlitNamedFramebuffer(this.fb.framebuffer.id, this.fbTranslucent.framebuffer.id, 0,0, viewport.width, viewport.height, 0,0, viewport.width, viewport.height, msk, GL_NEAREST);
-
-        //Opaque depth is final at this point
-        this.opaqueDepthMirror.copyFrom(this.fb.getDepthTex());
     }
 
     @Override
     protected void finish(Viewport<?> viewport, int sourceDepthTexture, int outputFramebuffer, int srcWidth, int srcHeight) {
-        this.translucentDepthMirror.copyFrom(this.fbTranslucent.getDepthTex());
-
         if (this.data.renderToVanillaDepth) {
             //We can only depthblit out if destination size is the same, if they arnt, force them tobe
             boolean mustFiddledViewport = srcWidth != viewport.width  || srcHeight != viewport.height;

@@ -1,7 +1,7 @@
 package me.cortex.voxy.client.core;
 
 import com.mojang.renderpearl.backend.opengl.GlConst;
-import me.cortex.voxy.client.core.gl.GlStateAccess;
+import me.cortex.voxy.client.core.gl.VanillaGlState;
 import me.cortex.voxy.client.TimingStatistics;
 import me.cortex.voxy.client.VoxyClient;
 import me.cortex.voxy.client.config.VoxyConfig;
@@ -180,8 +180,8 @@ public class VoxyRenderSystem {
         }
 
         for (int i = 0; i < 12; i++) {
-            GlStateAccess.get()._activeTexture(GlConst.GL_TEXTURE0+i);
-            GlStateAccess.get()._bindTexture(0);
+            VanillaGlState.get()._activeTexture(GlConst.GL_TEXTURE0+i);
+            VanillaGlState.get()._bindTexture(0);
             glBindSampler(i, 0);
         }
     }
@@ -277,10 +277,10 @@ public class VoxyRenderSystem {
             oldBufferBindings[i] = glGetIntegeri(GL_SHADER_STORAGE_BUFFER_BINDING, i);
         }
 
-        GlStateAccess.get()._enableDepthTest();
-        GlStateAccess.get()._depthFunc(this.properties.closerEqualDepthCompare());
-        GlStateAccess.get()._depthMask(true);
-        GlStateAccess.get()._disablePolygonOffset();
+        VanillaGlState.get()._enableDepthTest();
+        VanillaGlState.get()._depthFunc(this.properties.closerEqualDepthCompare());
+        VanillaGlState.get()._depthMask(true);
+        VanillaGlState.get()._disablePolygonOffset();
 
         int oldFB = GL11.glGetInteger(GL_DRAW_FRAMEBUFFER_BINDING);
 
@@ -353,16 +353,16 @@ public class VoxyRenderSystem {
 
         {//Reset state manager stuffs
             glUseProgram(0);
-            GlStateAccess.get()._enableDepthTest();
+            VanillaGlState.get()._enableDepthTest();
             glEnable(GL_DEPTH_TEST);
             glDisable(GL_STENCIL_TEST);
 
             glBindVertexArray(0);
 
-            GlStateAccess.get()._activeTexture(GlConst.GL_TEXTURE1);
+            VanillaGlState.get()._activeTexture(GlConst.GL_TEXTURE1);
             for (int i = 0; i < 12; i++) {
-                GlStateAccess.get()._activeTexture(GlConst.GL_TEXTURE0+i);
-                GlStateAccess.get()._bindTexture(0);
+                VanillaGlState.get()._activeTexture(GlConst.GL_TEXTURE0+i);
+                VanillaGlState.get()._bindTexture(0);
                 glBindSampler(i, 0);
             }
 
@@ -373,13 +373,13 @@ public class VoxyRenderSystem {
             for (int i = 0; i < oldBufferBindings.length; i++) {
                 glBindBufferBase(GL_SHADER_STORAGE_BUFFER, i, oldBufferBindings[i]);
             }
-            GlStateAccess.get()._blendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+            VanillaGlState.get()._blendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
             glBlendEquation(GL_FUNC_ADD);
-            GlStateAccess.get()._blendFuncSeparate(0,0, 0, 0);
+            VanillaGlState.get()._blendFuncSeparate(0,0, 0, 0);
             glBlendFunc(0, 0);
-            GlStateAccess.get()._disableBlend(0);
+            VanillaGlState.get()._disableBlend(0);
             glDisable(GL_BLEND);
-            GlStateAccess.get()._depthFunc(GL_LESS);
+            VanillaGlState.get()._depthFunc(GL_LESS);
             glDepthFunc(GL_LESS);
 
             //((SodiumShader) Iris.getPipelineManager().getPipelineNullable().getSodiumPrograms().getProgram(DefaultTerrainRenderPasses.CUTOUT).getInterface()).setupState(DefaultTerrainRenderPasses.CUTOUT, fogParameters);

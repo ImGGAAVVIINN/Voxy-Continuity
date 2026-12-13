@@ -21,8 +21,7 @@ accessible method net/minecraft/client/multiplayer/ClientChunkCache$Storage getI
 
 accessible field net/minecraft/world/level/block/StairBlock baseState Lnet/minecraft/world/level/block/state/BlockState;
 
-# Minecraft 26.4 made the OpenGL backend classes package private, voxy needs their GL handles
+accessible class com/mojang/renderpearl/backend/opengl/GlDevice
+accessible field com/mojang/renderpearl/frontend/FrontendGpuDevice backend Lcom/mojang/renderpearl/backend/api/GpuDeviceBackend;
 accessible class com/mojang/renderpearl/backend/opengl/GlTexture
 accessible class com/mojang/renderpearl/backend/opengl/GlSampler
-accessible class com/mojang/renderpearl/backend/opengl/GlBuffer
-accessible class com/mojang/renderpearl/backend/opengl/GlDevice

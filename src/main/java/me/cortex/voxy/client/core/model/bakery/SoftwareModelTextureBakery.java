@@ -8,9 +8,9 @@ import me.cortex.voxy.common.util.UnsafeUtil;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.block.BlockAndTintGetter;
 import net.minecraft.client.renderer.block.FluidRenderer;
+import net.minecraft.client.model.geom.builders.UVPair;
 import net.minecraft.client.renderer.block.dispatch.BlockStateModelPart;
 import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
-import net.minecraft.client.model.geom.builders.UVPair;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.resources.Identifier;
@@ -176,23 +176,24 @@ public class SoftwareModelTextureBakery {
             public int getMinY() {
                 return 0;
             }
-        }, BlockPos.ZERO, (layer, fx, fy, fz, quad, tintColor, brightness, lightCoords)->{
-            //Since 26.4 the fluid renderer emits whole quads (with no material info) instead of writing vertices into a consumer
+        }, BlockPos.ZERO, (layer, fx, fy, fz, quad, tint, brightness, light)->{
             ReuseVertexConsumer vc;
             if (layer == ChunkSectionLayer.TRANSLUCENT) {
                 vc = this.translucentVC;
             } else {
-                if (layer == ChunkSectionLayer.CUTOUT) {
-                    this.opaqueVC.setDefaultMeta(this.opaqueVC.getDefaultMeta()|1);//set discard
-                } else {
-                    this.opaqueVC.setDefaultMeta(this.opaqueVC.getDefaultMeta()&~1);//remove discard
-                }
                 vc = this.opaqueVC;
+                if (layer == ChunkSectionLayer.CUTOUT) {
+                    vc.setDefaultMeta(vc.getDefaultMeta()|1);//set discard
+                } else {
+                    vc.setDefaultMeta(vc.getDefaultMeta()&~1);//remove discard
+                }
             }
+            //Fluid quads have no material info, so emit the raw vertices (same as the old VertexConsumer path)
             for (int i = 0; i < 4; i++) {
                 var pos = quad.position(i);
                 long puv = quad.packedUV(i);
-                vc.addVertex(fx + pos.x(), fy + pos.y(), fz + pos.z()).setUv(UVPair.unpackU(puv), UVPair.unpackV(puv));
+                vc.addVertex(fx + pos.x(), fy + pos.y(), fz + pos.z())
+                  .setUv(UVPair.unpackU(puv), UVPair.unpackV(puv));
             }
         }, state, state.getFluidState());
         this.translucentVC.setDefaultMeta(0);//Reset default meta
