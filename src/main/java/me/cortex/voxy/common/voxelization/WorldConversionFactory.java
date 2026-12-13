@@ -148,7 +148,8 @@ public class WorldConversionFactory {
             for (int y = 0; y < 4; y++) {
                 for (int z = 0; z < 4; z++) {
                     for (int x = 0; x < 4; x++) {
-                        int bid = stateMapper.getIdForBiome(biomeContainer.get(x, y, z));
+                        // 26.4 keeps one biome per block: sample each 4x4x4 cell at its corner block
+                        int bid = stateMapper.getIdForBiome(biomeContainer.get(x << 2, y << 2, z << 2));
                         biomes[i++] = bid;
                         if (inital==-1) inital = bid;
                         shouldZoom &= inital == bid;//Evil hacky trick, we only need to zoom if on a biome boarder
