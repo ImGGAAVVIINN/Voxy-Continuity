@@ -26,8 +26,13 @@ public class ModelBakerySubsystem {
         this.factory = new ModelFactory(mapper, this.storage);
         this.processingThread = new Thread(()->{//TODO replace this with something good/integrate it into the async processor so that we just have less threads overall
             while (this.isRunning) {
-                while (this.factory.processAllThings());
-                LockSupport.park();
+                //Stop draining as soon as shutdown is signalled. Otherwise quitting the world would block on
+                //finishing the entire outstanding bake backlog (which can be tens of thousands of CTM
+                //variants) even though the whole factory is about to be freed
+                while (this.isRunning && this.factory.processAllThings());
+                if (this.isRunning) {
+                    LockSupport.park();
+                }
             }
         }, "Model factory processor");
         this.processingThread.setUncaughtExceptionHandler((t,e)->{
@@ -54,6 +59,12 @@ public class ModelBakerySubsystem {
             this.processingThread.join();
         } catch (InterruptedException e) {
             throw new RuntimeException(e);
+        }
+
+        int abandoned = this.factory.getInflightCount();
+        if (abandoned != 0) {
+            //Bakes left over at shutdown are intentionally discarded, the factory is freed straight after
+            Logger.info("Discarded " + abandoned + " pending model bakes at shutdown");
         }
 
         this.factory.free();

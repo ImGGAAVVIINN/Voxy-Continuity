@@ -329,10 +329,13 @@ public class VoxyRenderSystem {
             //Tick upload stream (this is ok to do here as upload ticking is just memory management)
             UploadStream.INSTANCE.tick();
 
-            while (this.renderDistanceTracker.setCenterAndProcess(viewport.cameraX, viewport.cameraZ) && VoxyClient.isFrexActive());//While FF is active, run until everything is processed
+            //While FF is active, run until everything is processed, but never for longer than the
+            // per-frame budget, otherwise a large backlog (e.g. CTM variant bakes) freezes the game
+            long frexDeadline = System.nanoTime() + VoxyClient.FREX_WORK_BUDGET_NANOS;
+            while (this.renderDistanceTracker.setCenterAndProcess(viewport.cameraX, viewport.cameraZ) && VoxyClient.isFrexActive() && System.nanoTime() < frexDeadline);
             TimingStatistics.H.start();
             //Done here as is allows less gl state resetup
-            do { this.modelService.tick(900_000); } while (VoxyClient.isFrexActive() && !this.modelService.areQueuesEmpty());
+            do { this.modelService.tick(900_000); } while (VoxyClient.isFrexActive() && !this.modelService.areQueuesEmpty() && System.nanoTime() < frexDeadline);
             TimingStatistics.H.stop();
         }
 

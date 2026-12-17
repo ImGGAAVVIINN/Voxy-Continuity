@@ -107,8 +107,42 @@ public class ModelFactory {
     private final boolean ctmEnabled;
     //Per block state id CTM sensitivity: 0 = not probed, 1 = context sensitive, 2 = probed insensitive
     private final byte[] ctmFlags;
-    //Copy-on-write map of (blockId, 6 face adjacent neighbor block ids) -> model id for CTM sensitive blocks
+    //Copy-on-write map of (blockId, 26 neighbor block ids) -> model id for CTM sensitive blocks
     private volatile VariantTable variantTable = new VariantTable(16);
+    //Variant puts waiting to be applied to variantTable, keyed by (blockId, signature) so repeated puts
+    //(e.g. an in flight marker overwritten by the resolved id) collapse onto one entry in O(1). Applying
+    //a put rebuilds the whole table, so instead of rebuilding once per resolved variant (quadratic in the
+    //number of variants) puts are batched and applied with a single rebuild per processAllThings pass.
+    //Guarded by blockStatesInFlightLock
+    private final java.util.HashMap<VariantKey, Integer> pendingVariantPuts = new java.util.HashMap<>();
+    //Array keyed wrapper giving value equality over the 26 long signature
+    private static final class VariantKey {
+        final int blockId;
+        final long[] sig;
+
+        VariantKey(int blockId, long[] sig) {
+            this.blockId = blockId;
+            this.sig = sig;
+        }
+
+        @Override
+        public int hashCode() {
+            int h = this.blockId;
+            for (int i = 0; i < CTM_SIGNATURE_LENGTH; i++) {
+                long v = this.sig[i];
+                h = h*31 + (int) (v ^ (v >>> 32));
+            }
+            return h;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (!(o instanceof VariantKey other) || other.blockId != this.blockId) {
+                return false;
+            }
+            return VariantTable.sigMatches(this.sig, other.sig);
+        }
+    }
 
 
     //Model data might also contain a constant colour if the colour resolver produces a constant colour, this saves space in the
@@ -220,15 +254,14 @@ public class ModelFactory {
             var blockState = this.resolveBlockState(blockId);
             this.blockStatesInFlightLock.lock();
             try {
-                VariantTable table = this.variantTable;
-                if (table.get(blockId, ctmSig) != VariantTable.ABSENT) {
+                if (this.variantGetIncludingPending(blockId, ctmSig) != VariantTable.ABSENT) {
                     //Variant is already baked or in flight
                     return false;
                 }
 
                 VarHandle.loadLoadFence();
 
-                this.variantTable = table.withPut(blockId, ctmSig, VariantTable.IN_FLIGHT);
+                this.addPendingVariant(blockId, ctmSig, VariantTable.IN_FLIGHT);
                 this.bakeQueue.add(new BlockBake(blockId, blockState, ctmSig));
                 return true;
             } finally {
@@ -435,6 +468,8 @@ public class ModelFactory {
         }
 
         while (this.processModelResult());
+        //Apply the variant puts produced above in a single batch (see putVariant/flushVariantPuts)
+        this.flushVariantPuts();
         return (this.blockStatesInFlight.size()!=0)||(!this.bakeQueue.isEmpty())||!this.biomeQueue.isEmpty();
     }
 
@@ -526,7 +561,7 @@ public class ModelFactory {
             //Variant results are deduplicated against the variant table instead, a variant that was already
             // resolved (e.g. raced with the probe registration) is simply dropped
             this.blockStatesInFlightLock.lock();
-            int existing = this.variantTable.get(blockId, ctmSig);
+            int existing = this.variantGetIncludingPending(blockId, ctmSig);
             this.blockStatesInFlightLock.unlock();
             if (existing >= 0) {
                 return null;
@@ -849,14 +884,14 @@ public class ModelFactory {
         if (isVariant) {
             this.blockStatesInFlightLock.lock();
             try {
-                int existing = this.variantTable.get(blockId, ctmSig);
+                int existing = this.variantGetIncludingPending(blockId, ctmSig);
                 int base = this.idMappings[blockId];
                 if (existing == VariantTable.ABSENT && base == -1) {
                     //Probe path racing the default bake, leave it absent so the variant gets re-requested
                     // once the default model exists and then degrades to the default model id
                     return null;
                 }
-                this.variantTable = this.variantTable.withPut(blockId, ctmSig, Math.max(0, base));
+                this.addPendingVariant(blockId, ctmSig, Math.max(0, base));
             } finally {
                 this.blockStatesInFlightLock.unlock();
             }
@@ -1173,14 +1208,72 @@ public class ModelFactory {
         return sig;
     }
 
-    //Publishes a resolved variant model id, takes blockStatesInFlightLock (safe to call with it held)
+    //Publishes a resolved variant model id. The put is only recorded here and applied to the (copy on
+    //write) variant table in a batch by flushVariantPuts, as applying a put rebuilds the whole table
     private void putVariant(int blockId, long[] ctmSig, int modelId) {
         this.blockStatesInFlightLock.lock();
         try {
-            this.variantTable = this.variantTable.withPut(blockId, ctmSig, modelId);
+            this.addPendingVariant(blockId, ctmSig, modelId);
         } finally {
             this.blockStatesInFlightLock.unlock();
         }
+    }
+
+    //Records a pending variant put. Must be called while holding blockStatesInFlightLock. Overwriting an
+    //existing pending entry is O(1) as the map is keyed by (blockId, signature)
+    private void addPendingVariant(int blockId, long[] ctmSig, int value) {
+        this.pendingVariantPuts.put(new VariantKey(blockId, ctmSig.clone()), value);
+    }
+
+    //Applies all pending variant puts to the variant table with a single copy on write rebuild. Entries
+    //that already hold their target value are skipped, so a batch that only re-resolves known variants
+    //does not rebuild the table at all. Returns true if the table was rebuilt
+    private boolean flushVariantPuts() {
+        this.blockStatesInFlightLock.lock();
+        try {
+            if (this.pendingVariantPuts.isEmpty()) {
+                return false;
+            }
+            VariantTable table = this.variantTable;
+            boolean changed = false;
+            for (var entry : this.pendingVariantPuts.entrySet()) {
+                VariantKey key = entry.getKey();
+                if (table.get(key.blockId, key.sig) != entry.getValue()) {
+                    changed = true;
+                    break;
+                }
+            }
+            if (changed) {
+                //Grow once for the whole batch rather than per entry
+                int capacity = table.mask+1;
+                long needed = (long) table.occupied + this.pendingVariantPuts.size();
+                int newCapacity = capacity;
+                while ((long) newCapacity < needed*2 && newCapacity < (1<<29)) {
+                    newCapacity <<= 1;
+                }
+                VariantTable out = table.copy(newCapacity);
+                for (var entry : this.pendingVariantPuts.entrySet()) {
+                    VariantKey key = entry.getKey();
+                    out.insert(key.blockId, key.sig, 0, entry.getValue());
+                }
+                this.variantTable = out;
+            }
+            this.pendingVariantPuts.clear();
+            return changed;
+        } finally {
+            this.blockStatesInFlightLock.unlock();
+        }
+    }
+
+    //Variant table lookup that also observes puts that are still pending, used by the factory thread
+    //(and addEntry) so that bookkeeping sees in-flight variants before the batch is applied
+    private int variantGetIncludingPending(int blockId, long[] ctmSig) {
+        int existing = this.variantTable.get(blockId, ctmSig);
+        if (existing != VariantTable.ABSENT) {
+            return existing;
+        }
+        Integer pending = this.pendingVariantPuts.get(new VariantKey(blockId, ctmSig));
+        return pending != null ? pending : VariantTable.ABSENT;
     }
 
     public int getFluidClientStateId(int clientBlockStateId) {
@@ -1267,6 +1360,14 @@ public class ModelFactory {
             return match;
         }
 
+        static boolean sigMatches(long[] a, long[] b) {
+            boolean match = true;
+            for (int i = 0; i < CTM_SIGNATURE_LENGTH; i++) {
+                match &= a[i] == b[i];
+            }
+            return match;
+        }
+
         int get(int blockId, long[] sig) {
             int slot = slotFor(blockId, sig, 0, this.mask);
             while (true) {
@@ -1283,7 +1384,7 @@ public class ModelFactory {
         }
 
         //Copies the signature (starting at srcBase in `src`) into the table
-        private void insert(int blockId, long[] src, int srcBase, int value) {
+        void insert(int blockId, long[] src, int srcBase, int value) {
             int slot = slotFor(blockId, src, srcBase, this.mask);
             while (true) {
                 int base = slot*STRIDE;
@@ -1303,18 +1404,16 @@ public class ModelFactory {
             }
         }
 
-        //Returns a new table with the entry put, `this` is never mutated as readers may be using it
-        VariantTable withPut(int blockId, long[] sig, int value) {
-            int capacity = this.mask+1;
-            int newCapacity = ((this.occupied+1)*2 > capacity)?capacity*2:capacity;
-            VariantTable out = new VariantTable(newCapacity);
+        //Returns a new independent copy of this table with room for `capacity` entries, used to apply a
+        //batch of puts with a single rebuild (`this` is never mutated as readers may be using it)
+        VariantTable copy(int capacity) {
+            VariantTable out = new VariantTable(capacity);
             for (int slot = 0; slot <= this.mask; slot++) {
                 int base = slot*STRIDE;
                 long key = this.keys[base];
                 if (key == ABSENT) continue;
                 out.insert((int) key, this.keys, base+1, this.values[slot]);
             }
-            out.insert(blockId, sig, 0, value);
             return out;
         }
     }
