@@ -137,7 +137,7 @@ public final class ReuseVertexConsumer implements VertexConsumer {
         int meta = 0;
         meta |= forceSolid?0:(quad.chunkLayer()!=ChunkSectionLayer.SOLID?1:0);//has discard
         meta |= quad.tintIndex()!=-1?4:0;//has tinting
-        this.anyShaded |= quad.diffuseShade();
+        this.anyShaded |= true; // 26.4: QuadView.diffuseShade() removed; ShadeMode is VANILLA/ENHANCED
         var sprite = this.spriteFinder==null?null:this.spriteFinder.find(quad);
         this.anyDarkendTex |= sprite!=null && sprite.contents().mipmapStrategy == MipmapStrategy.DARK_CUTOUT;
         this.ensureCanPut();
