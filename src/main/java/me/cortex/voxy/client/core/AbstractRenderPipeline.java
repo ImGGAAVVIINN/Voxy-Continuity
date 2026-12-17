@@ -202,6 +202,10 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
         //Compute the mip chain
         viewport.hiZBuffer.buildMipChain(depthBuffer, viewport.width, viewport.height);
 
+        //While frex (flawless frames) is active the loop below keeps running full traversal passes
+        // until all work is done, bound it to a per-frame budget so a large backlog (e.g. CTM
+        // variant bakes) can not freeze the game on save&quit/leave server/shader reload
+        long frexDeadline = System.nanoTime() + VoxyClient.FREX_WORK_BUDGET_NANOS;
         do {
             TimingStatistics.main.stop();
             TimingStatistics.dynamic.start();
@@ -224,7 +228,7 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
             TimingStatistics.F.start();
             this.traversal.doTraversal(viewport);
             TimingStatistics.F.stop();
-        } while (this.frexStillHasWork.getAsBoolean());
+        } while (System.nanoTime() < frexDeadline && this.frexStillHasWork.getAsBoolean());
     }
 
     @Override

@@ -19,6 +19,9 @@ import java.util.function.Function;
 
 public class VoxyClient implements ClientModInitializer {
     private static final HashSet<String> FREX = new HashSet<>();
+    //Max render-thread time per frame spent draining frex (flawless frames) work, prevents a large
+    // backlog (e.g. CTM variant bakes) from freezing the game on save&quit/leave server/shader reload
+    public static final long FREX_WORK_BUDGET_NANOS = 50_000_000;
     private static FileLock EXCLUSIVE_LOCK;
     public static void initVoxyClient() {
         Capabilities.init();//Ensure clinit is called
