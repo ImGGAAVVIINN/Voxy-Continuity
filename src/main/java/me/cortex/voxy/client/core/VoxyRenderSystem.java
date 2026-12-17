@@ -338,7 +338,7 @@ public class VoxyRenderSystem {
             while (this.renderDistanceTracker.setCenterAndProcess(viewport.cameraX, viewport.cameraZ) && VoxyClient.isFrexActive() && System.nanoTime() < frexDeadline);
             TimingStatistics.H.start();
             //Done here as is allows less gl state resetup
-            do { this.modelService.tick(900_000); } while (VoxyClient.isFrexActive() && !this.modelService.areQueuesEmpty() && System.nanoTime() < frexDeadline);
+            do { this.modelService.tick(); } while (VoxyClient.isFrexActive() && !this.modelService.areQueuesEmpty() && System.nanoTime() < frexDeadline);
             TimingStatistics.H.stop();
         }
 
